@@ -73,7 +73,13 @@ class DependencyMapper:
         except Exception as e:
             logger.warning(f"Failed to parse {file_name} with sqlglot: {e}")
         
-        # Fallback: catch any unresolved sequence mentions
+        # Regex-based fallback analysis (for when sqlglot fails to parse)
+        usages.extend(self._regex_analyze_insert(raw_sql, file_name))
+        usages.extend(self._regex_analyze_merge(raw_sql, file_name))
+        usages.extend(self._regex_analyze_create_table_default(raw_sql, file_name))
+        usages.extend(self._regex_analyze_update(raw_sql, file_name))
+        
+        # Final safety net: catch any remaining unresolved sequence mentions
         unresolved = self._detect_unresolved(raw_sql, file_name, usages)
         usages.extend(unresolved)
         
@@ -404,12 +410,273 @@ class DependencyMapper:
         
         return '\n'.join(snippet_lines)
     
+    def _regex_analyze_insert(self, raw_sql: str, file_name: str) -> List[SequenceUsage]:
+        """
+        Regex-based fallback to detect INSERT INTO ... sequence.NEXTVAL patterns.
+        
+        This method uses regex to find INSERT statements that sqlglot couldn't parse.
+        It looks for patterns like:
+        INSERT INTO schema.table (...) VALUES (..., sequence.nextval, ...)
+        
+        Args:
+            raw_sql: Original SQL text
+            file_name: Source file name
+            
+        Returns:
+            List of detected sequence usages
+        """
+        usages = []
+        
+        # Pattern to find INSERT INTO statements with table name
+        # This will match INSERT INTO with optional schema prefix and quoted identifiers
+        insert_pattern = r'INSERT\s+INTO\s+(?:"?(\w+)"?\.)?"?(\w+)"?\s*\('
+        
+        for insert_match in re.finditer(insert_pattern, raw_sql, re.IGNORECASE | re.DOTALL):
+            schema = insert_match.group(1)
+            table_name = insert_match.group(2)
+            insert_start = insert_match.start()
+            
+            # Find the end of this INSERT statement (look for semicolon or next statement)
+            insert_end = raw_sql.find(';', insert_start)
+            if insert_end == -1:
+                insert_end = min(insert_start + 5000, len(raw_sql))  # Limit search to 5000 chars
+            
+            insert_block = raw_sql[insert_start:insert_end]
+            
+            # Look for sequence usage within this INSERT block
+            for seq_name in self.registry.get_all_sequences():
+                seq_name_only = seq_name.split('.')[-1] if '.' in seq_name else seq_name
+                
+                # Check both qualified and simple sequence names
+                for check_name in [seq_name, seq_name_only]:
+                    pattern = rf'\b{re.escape(check_name)}\.NEXTVAL\b'
+                    
+                    for seq_match in re.finditer(pattern, insert_block, re.IGNORECASE):
+                        # Calculate line number
+                        line_num = raw_sql[:insert_start + seq_match.start()].count('\n') + 1
+                        snippet = self._get_snippet(raw_sql, line_num)
+                        
+                        usage = SequenceUsage(
+                            sequence_name=seq_name,
+                            table_name=table_name.upper(),
+                            context_type=ContextType.INSERT,
+                            file_name=file_name,
+                            line_number=line_num,
+                            snippet=snippet
+                        )
+                        usages.append(usage)
+                        
+                        logger.info(f"Mapped sequence {seq_name} to table {table_name.upper()} in INSERT (regex fallback)")
+                        break  # Only match once per sequence per INSERT
+        
+        return usages
+    
+    def _regex_analyze_merge(self, raw_sql: str, file_name: str) -> List[SequenceUsage]:
+        """
+        Regex-based fallback to detect MERGE INTO ... sequence.NEXTVAL patterns.
+        
+        Args:
+            raw_sql: Original SQL text
+            file_name: Source file name
+            
+        Returns:
+            List of detected sequence usages
+        """
+        usages = []
+        
+        # Pattern to find MERGE INTO statements with table name
+        merge_pattern = r'MERGE\s+INTO\s+(?:"?(\w+)"?\.)?"?(\w+)"?\s+'
+        
+        for merge_match in re.finditer(merge_pattern, raw_sql, re.IGNORECASE):
+            schema = merge_match.group(1)
+            table_name = merge_match.group(2)
+            merge_start = merge_match.start()
+            
+            # Find the end of this MERGE statement
+            merge_end = raw_sql.find(';', merge_start)
+            if merge_end == -1:
+                merge_end = min(merge_start + 10000, len(raw_sql))  # MERGE can be long
+            
+            merge_block = raw_sql[merge_start:merge_end]
+            
+            # Look for sequence usage within this MERGE block
+            for seq_name in self.registry.get_all_sequences():
+                seq_name_only = seq_name.split('.')[-1] if '.' in seq_name else seq_name
+                
+                for check_name in [seq_name, seq_name_only]:
+                    pattern = rf'\b{re.escape(check_name)}\.NEXTVAL\b'
+                    
+                    for seq_match in re.finditer(pattern, merge_block, re.IGNORECASE):
+                        line_num = raw_sql[:merge_start + seq_match.start()].count('\n') + 1
+                        snippet = self._get_snippet(raw_sql, line_num)
+                        
+                        usage = SequenceUsage(
+                            sequence_name=seq_name,
+                            table_name=table_name.upper(),
+                            context_type=ContextType.UPDATE,  # MERGE is like UPDATE
+                            file_name=file_name,
+                            line_number=line_num,
+                            snippet=snippet
+                        )
+                        usages.append(usage)
+                        
+                        logger.info(f"Mapped sequence {seq_name} to table {table_name.upper()} in MERGE (regex fallback)")
+                        break
+        
+        return usages
+    
+    def _regex_analyze_create_table_default(self, raw_sql: str, file_name: str) -> List[SequenceUsage]:
+        """
+        Regex-based fallback to detect CREATE TABLE with DEFAULT sequence.NEXTVAL.
+        
+        Args:
+            raw_sql: Original SQL text
+            file_name: Source file name
+            
+        Returns:
+            List of detected sequence usages
+        """
+        usages = []
+        
+        # Pattern to find CREATE TABLE statements
+        create_table_pattern = r'CREATE\s+TABLE\s+(?:"?(\w+)"?\.)?"?(\w+)"?\s*\('
+        
+        for create_match in re.finditer(create_table_pattern, raw_sql, re.IGNORECASE):
+            schema = create_match.group(1)
+            table_name = create_match.group(2)
+            create_start = create_match.start()
+            
+            # Find the end of this CREATE TABLE statement (look for closing paren and semicolon)
+            # Oracle CREATE TABLE can be very long with constraints
+            create_end = create_start
+            paren_count = 0
+            found_open = False
+            
+            for i in range(create_start, min(create_start + 50000, len(raw_sql))):
+                if raw_sql[i] == '(':
+                    paren_count += 1
+                    found_open = True
+                elif raw_sql[i] == ')':
+                    paren_count -= 1
+                    if found_open and paren_count == 0:
+                        # Find the semicolon after the closing paren
+                        semicolon_pos = raw_sql.find(';', i)
+                        if semicolon_pos != -1:
+                            create_end = semicolon_pos
+                        else:
+                            create_end = i + 100
+                        break
+            
+            if create_end == create_start:
+                continue
+            
+            create_block = raw_sql[create_start:create_end]
+            
+            # Look for DEFAULT ... sequence.NEXTVAL within this CREATE TABLE block
+            for seq_name in self.registry.get_all_sequences():
+                seq_name_only = seq_name.split('.')[-1] if '.' in seq_name else seq_name
+                
+                for check_name in [seq_name, seq_name_only]:
+                    # Pattern: DEFAULT followed by sequence.NEXTVAL
+                    pattern = rf'DEFAULT\s+{re.escape(check_name)}\.NEXTVAL\b'
+                    
+                    for seq_match in re.finditer(pattern, create_block, re.IGNORECASE):
+                        line_num = raw_sql[:create_start + seq_match.start()].count('\n') + 1
+                        snippet = self._get_snippet(raw_sql, line_num)
+                        
+                        usage = SequenceUsage(
+                            sequence_name=seq_name,
+                            table_name=table_name.upper(),
+                            context_type=ContextType.DEFAULT,
+                            file_name=file_name,
+                            line_number=line_num,
+                            snippet=snippet
+                        )
+                        usages.append(usage)
+                        
+                        logger.info(f"Mapped sequence {seq_name} to table {table_name.upper()} in CREATE TABLE DEFAULT (regex fallback)")
+                        break
+        
+        return usages
+    
+    def _regex_analyze_update(self, raw_sql: str, file_name: str) -> List[SequenceUsage]:
+        """
+        Regex-based fallback to detect UPDATE ... SET column = sequence.NEXTVAL patterns.
+        
+        This catches UPDATE statements that sqlglot couldn't parse, including
+        cases with sequences from external schemas.
+        
+        Args:
+            raw_sql: Original SQL text
+            file_name: Source file name
+            
+        Returns:
+            List of detected sequence usages
+        """
+        usages = []
+        
+        # Pattern to find UPDATE statements with table name
+        update_pattern = r'UPDATE\s+(?:"?(\w+)"?\.)?"?(\w+)"?\s+'
+        
+        for update_match in re.finditer(update_pattern, raw_sql, re.IGNORECASE):
+            schema = update_match.group(1)
+            table_name = update_match.group(2)
+            update_start = update_match.start()
+            
+            # Find the end of this UPDATE statement (look for semicolon or WHERE clause end)
+            update_end = raw_sql.find(';', update_start)
+            if update_end == -1:
+                update_end = min(update_start + 3000, len(raw_sql))
+            
+            update_block = raw_sql[update_start:update_end]
+            
+            # Look for any sequence.nextval pattern (including external schemas)
+            # Pattern: schema.sequence_name.NEXTVAL or just sequence_name.NEXTVAL
+            seq_pattern = r'(?:(\w+)\.)?(\w+)\.NEXTVAL\b'
+            
+            for seq_match in re.finditer(seq_pattern, update_block, re.IGNORECASE):
+                seq_schema = seq_match.group(1)
+                seq_name = seq_match.group(2)
+                
+                # Build full sequence name
+                if seq_schema:
+                    full_seq_name = f"{seq_schema.upper()}.{seq_name.upper()}"
+                else:
+                    full_seq_name = seq_name.upper()
+                
+                # Check if this sequence is in our registry (defined in analyzed files)
+                # If not, it's an external sequence, but we still want to map it
+                if self.registry.exists(full_seq_name):
+                    # Use the exact name from registry
+                    for reg_seq in self.registry.get_all_sequences():
+                        if reg_seq.upper() == full_seq_name or reg_seq.endswith('.' + seq_name.upper()):
+                            full_seq_name = reg_seq
+                            break
+                
+                line_num = raw_sql[:update_start + seq_match.start()].count('\n') + 1
+                snippet = self._get_snippet(raw_sql, line_num)
+                
+                usage = SequenceUsage(
+                    sequence_name=full_seq_name,
+                    table_name=table_name.upper(),
+                    context_type=ContextType.UPDATE,
+                    file_name=file_name,
+                    line_number=line_num,
+                    snippet=snippet
+                )
+                usages.append(usage)
+                
+                logger.info(f"Mapped sequence {full_seq_name} to table {table_name.upper()} in UPDATE (regex fallback)")
+        
+        return usages
+    
     def _detect_unresolved(self, raw_sql: str, file_name: str, resolved_usages: List[SequenceUsage]) -> List[SequenceUsage]:
         """
         Safety net: Find any sequence mentions not captured by structured parsing.
         
         This ensures 100% coverage by flagging any sequence usage that
-        wasn't resolved to a specific table context.
+        wasn't resolved to a specific table context. This includes external sequences
+        from other schemas.
         
         Args:
             raw_sql: Original SQL text
@@ -424,29 +691,84 @@ class DependencyMapper:
         # Get all resolved positions
         resolved_lines = {(usage.file_name, usage.line_number) for usage in resolved_usages}
         
-        # Search for each known sequence in the raw SQL
+        # First, search for sequences we know about (from registry)
         for seq_name in self.registry.get_all_sequences():
-            # Pattern: sequence_name.NEXTVAL or sequence_name.CURRVAL
-            pattern = rf'\b{re.escape(seq_name)}\.(?:NEXTVAL|CURRVAL)\b'
+            # Extract just the sequence name without schema
+            seq_name_only = seq_name.split('.')[-1] if '.' in seq_name else seq_name
             
-            for match in re.finditer(pattern, raw_sql, re.IGNORECASE):
-                line_num = raw_sql[:match.start()].count('\n') + 1
+            # Pattern 1: Full qualified name (SCHEMA.SEQUENCE.NEXTVAL)
+            pattern_qualified = rf'\b{re.escape(seq_name)}\.(?:NEXTVAL|CURRVAL)\b'
+            
+            # Pattern 2: Just sequence name (SEQUENCE.NEXTVAL) 
+            pattern_simple = rf'\b{re.escape(seq_name_only)}\.(?:NEXTVAL|CURRVAL)\b'
+            
+            # Check both patterns
+            for pattern in [pattern_qualified, pattern_simple]:
+                for match in re.finditer(pattern, raw_sql, re.IGNORECASE):
+                    line_num = raw_sql[:match.start()].count('\n') + 1
+                    
+                    # Check if this position was already resolved
+                    if (file_name, line_num) not in resolved_lines:
+                        snippet = self._get_snippet(raw_sql, line_num)
+                        
+                        usage = SequenceUsage(
+                            sequence_name=seq_name,
+                            table_name=None,
+                            context_type=ContextType.UNRESOLVED,
+                            file_name=file_name,
+                            line_number=line_num,
+                            snippet=snippet
+                        )
+                        unresolved.append(usage)
+                        
+                        logger.warning(f"Unresolved usage of sequence {seq_name} at {file_name}:{line_num} - requires manual review")
+        
+        # Second, search for ANY sequence pattern (to catch external sequences)
+        # Pattern: schema.sequence_name.NEXTVAL or sequence_name.NEXTVAL
+        any_seq_pattern = r'\b(?:(\w+)\.)?(\w+)\.(?:NEXTVAL|CURRVAL)\b'
+        
+        for match in re.finditer(any_seq_pattern, raw_sql, re.IGNORECASE):
+            line_num = raw_sql[:match.start()].count('\n') + 1
+            
+            # Skip if already resolved
+            if (file_name, line_num) in resolved_lines:
+                continue
+            
+            # Skip if it's a variable (like p_seq_name.nextval - dynamic SQL)
+            matched_text = match.group(0)
+            if re.search(r'\bp_\w+\.', matched_text, re.IGNORECASE) or re.search(r'\bv_\w+\.', matched_text, re.IGNORECASE):
+                logger.debug(f"Skipping dynamic SQL sequence reference at {file_name}:{line_num}: {matched_text}")
+                continue
+            
+            seq_schema = match.group(1)
+            seq_name = match.group(2)
+            
+            # Build full sequence name
+            if seq_schema:
+                full_seq_name = f"{seq_schema.upper()}.{seq_name.upper()}"
+            else:
+                full_seq_name = seq_name.upper()
+            
+            # Check if we've already reported this one
+            already_found = any(
+                u.sequence_name == full_seq_name and u.line_number == line_num 
+                for u in unresolved
+            )
+            
+            if not already_found:
+                snippet = self._get_snippet(raw_sql, line_num)
                 
-                # Check if this position was already resolved
-                if (file_name, line_num) not in resolved_lines:
-                    snippet = self._get_snippet(raw_sql, line_num)
-                    
-                    usage = SequenceUsage(
-                        sequence_name=seq_name,
-                        table_name=None,
-                        context_type=ContextType.UNRESOLVED,
-                        file_name=file_name,
-                        line_number=line_num,
-                        snippet=snippet
-                    )
-                    unresolved.append(usage)
-                    
-                    logger.warning(f"Unresolved usage of sequence {seq_name} at {file_name}:{line_num} - requires manual review")
+                usage = SequenceUsage(
+                    sequence_name=full_seq_name,
+                    table_name=None,
+                    context_type=ContextType.UNRESOLVED,
+                    file_name=file_name,
+                    line_number=line_num,
+                    snippet=snippet
+                )
+                unresolved.append(usage)
+                
+                logger.warning(f"Unresolved usage of sequence {full_seq_name} at {file_name}:{line_num} - requires manual review")
         
         return unresolved
 

@@ -176,7 +176,7 @@ def main():
         # Step 5: Generate report
         print("\n📊 Generating report...")
         
-        dependency_map = report_gen.build_dependency_map(all_usages)
+        dependency_map = report_gen.build_dependency_map(all_usages, registry)
         
         # Export JSON
         output_path = Path(args.output)

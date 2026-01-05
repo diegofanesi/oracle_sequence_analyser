@@ -94,8 +94,9 @@ class SequenceRegistry:
         """
         import re
         
-        # Pattern: CREATE SEQUENCE [schema.]sequence_name
-        pattern = r'\bCREATE\s+SEQUENCE\s+(?:(\w+)\.)?(\w+)'
+        # Pattern: CREATE SEQUENCE with optional quoted identifiers
+        # Matches: CREATE SEQUENCE schema.name or "schema"."name" or combinations
+        pattern = r'\bCREATE\s+SEQUENCE\s+(?:"?(\w+)"?\.)?"?(\w+)"?'
         
         for match in re.finditer(pattern, raw_sql, re.IGNORECASE):
             schema = match.group(1)

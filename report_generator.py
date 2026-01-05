@@ -29,7 +29,7 @@ class ReportGenerator:
         """Initialize the report generator."""
         logger.info("Initialized ReportGenerator")
     
-    def build_dependency_map(self, all_usages: List[SequenceUsage]) -> Dict[str, Any]:
+    def build_dependency_map(self, all_usages: List[SequenceUsage], sequence_registry=None) -> Dict[str, Any]:
         """
         Build the final dependency map structure.
         
@@ -40,6 +40,7 @@ class ReportGenerator:
         
         Args:
             all_usages: Complete list of all detected sequence usages
+            sequence_registry: Optional SequenceRegistry to get total sequences defined
             
         Returns:
             Dictionary formatted for JSON export
@@ -81,19 +82,53 @@ class ReportGenerator:
         # Sort unresolved by sequence name, then file, then line
         unresolved_list.sort(key=lambda x: (x["sequence_name"], x["file"], x["line_number"]))
         
+        # Count total sequences defined (from registry if available)
+        total_sequences_defined = 0
+        defined_sequences = set()
+        if sequence_registry:
+            total_sequences_defined = sequence_registry.get_sequence_count()
+            defined_sequences = sequence_registry.get_all_sequences()
+        
+        # Get unique sequences that have any usage (resolved or unresolved)
+        all_sequences_with_usage = set()
+        for usage in all_usages:
+            all_sequences_with_usage.add(usage.sequence_name)
+        
+        # Identify external/undefined sequences (used but not defined in analyzed files)
+        external_sequences = all_sequences_with_usage - defined_sequences
+        external_usages = []
+        if external_sequences:
+            for usage in resolved:
+                if usage.sequence_name in external_sequences:
+                    external_usages.append({
+                        "sequence_name": usage.sequence_name,
+                        "table_name": usage.table_name,
+                        "file": usage.file_name,
+                        "line_number": usage.line_number,
+                        "context_type": usage.context_type.value
+                    })
+        
         # Build final structure
         result = {
             "summary": {
-                "total_sequences_found": len(sequence_to_tables),
+                "total_sequences_defined": total_sequences_defined,
+                "sequences_with_resolved_mappings": len(sequence_to_tables),
+                "sequences_with_usage": len(all_sequences_with_usage),
+                "external_sequences_referenced": len(external_sequences),
                 "total_resolved_mappings": len(resolved),
                 "total_unresolved_usages": len(unresolved_list),
                 "unique_tables_referenced": len(set(usage.table_name for usage in resolved if usage.table_name))
             },
             "mappings": mappings,
+            "external_sequences": sorted([{
+                "sequence_name": seq,
+                "note": "Used but not defined in analyzed files (may be from different schema)"
+            } for seq in external_sequences], key=lambda x: x["sequence_name"]),
+            "external_usages": external_usages,
             "unresolved_usages": unresolved_list
         }
         
-        logger.info(f"Built dependency map: {len(mappings)} sequences mapped, {len(unresolved_list)} unresolved usages")
+        logger.info(f"Built dependency map: {len(mappings)} sequences mapped, {len(external_sequences)} external sequences, {len(unresolved_list)} unresolved usages")
         
         return result
     
@@ -126,16 +161,20 @@ class ReportGenerator:
         summary = data.get("summary", {})
         mappings = data.get("mappings", [])
         unresolved = data.get("unresolved_usages", [])
+        external = data.get("external_sequences", [])
         
         print("\n" + "="*70)
         print("ORACLE SEQUENCE DEPENDENCY MAPPER - ANALYSIS SUMMARY")
         print("="*70)
         
         print(f"\n📊 Statistics:")
-        print(f"  • Total Sequences Found:     {summary.get('total_sequences_found', 0)}")
-        print(f"  • Resolved Mappings:         {summary.get('total_resolved_mappings', 0)}")
-        print(f"  • Unique Tables Referenced:  {summary.get('unique_tables_referenced', 0)}")
-        print(f"  • Unresolved Usages:         {summary.get('total_unresolved_usages', 0)}")
+        print(f"  • Total Sequences Defined:       {summary.get('total_sequences_defined', 0)}")
+        print(f"  • Sequences with Usage Found:    {summary.get('sequences_with_usage', 0)}")
+        print(f"  • Sequences with Auto-Mapping:   {summary.get('sequences_with_resolved_mappings', 0)}")
+        print(f"  • External Sequences Referenced: {summary.get('external_sequences_referenced', 0)}")
+        print(f"  • Total Resolved Mappings:       {summary.get('total_resolved_mappings', 0)}")
+        print(f"  • Unique Tables Referenced:      {summary.get('unique_tables_referenced', 0)}")
+        print(f"  • Unresolved Usages:             {summary.get('total_unresolved_usages', 0)}")
         
         # Show sequence-to-table mappings
         if mappings:
@@ -149,6 +188,15 @@ class ReportGenerator:
             
             if len(mappings) > 10:
                 print(f"  ... and {len(mappings) - 10} more sequences")
+        
+        # Show external sequences (used but not defined in analyzed files)
+        if external:
+            print(f"\n🔗 External Sequences (used but not defined in analyzed files):")
+            for ext_seq in external[:5]:
+                print(f"  • {ext_seq['sequence_name']}")
+            
+            if len(external) > 5:
+                print(f"  ... and {len(external) - 5} more external sequences")
         
         # Show unresolved usages (requires manual review)
         if unresolved:

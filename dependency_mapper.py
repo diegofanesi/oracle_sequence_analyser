@@ -35,8 +35,8 @@ class DependencyMapper:
             sequence_registry: Registry containing all known sequences
         """
         self.registry = sequence_registry
-        # Removed instance-level _resolved_positions for thread safety
-        # Each analyze_file call will create its own local set
+        # Thread-local storage for resolved positions (one set per thread)
+        self._local = threading.local()
         logger.info("Initialized DependencyMapper")
     
     def analyze_file(self, raw_sql: str, file_name: str) -> List[SequenceUsage]:
@@ -55,14 +55,11 @@ class DependencyMapper:
         """
         usages = []
         
-        # Create a thread-local resolved positions set for this file
-        # Store it in a thread-local storage
-        if not hasattr(self, '_local'):
-            import threading
-            self._local = threading.local()
-        
-        # Initialize for this thread/file
-        self._local.resolved_positions = set()
+        # Initialize thread-local resolved positions for this file
+        if not hasattr(self._local, 'resolved_positions'):
+            self._local.resolved_positions = set()
+        else:
+            self._local.resolved_positions.clear()
         
         try:
             # Parse with sqlglot

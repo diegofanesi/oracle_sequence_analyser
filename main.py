@@ -103,7 +103,7 @@ Examples:
         '-j', '--jobs',
         type=int,
         default=None,
-        help='Number of parallel worker threads (default: CPU count)'
+        help='Number of parallel worker threads (default: CPU count, use 1 for sequential)'
     )
     
     return parser.parse_args()
@@ -158,28 +158,36 @@ def main():
         def process_definitions(file_path, file_size):
             """Process a single file for sequence definitions."""
             try:
+                logger.debug(f"[Pass 1] Starting: {file_path.name} ({file_size / (1024*1024):.2f} MB)")
                 raw_sql = file_manager.read_file(file_path)
                 clean_sql = sanitizer.remove_comments(raw_sql)
                 registry.extract_definitions(clean_sql, str(file_path))
-                return file_size, None
+                logger.debug(f"[Pass 1] Completed: {file_path.name}")
+                return (file_path, file_size, None)
             except Exception as e:
                 logger.error(f"Error processing {file_path} in Pass 1: {e}")
-                return file_size, str(e)
+                return (file_path, file_size, str(e))
         
         processed_size_pass1 = 0
         with tqdm(total=total_size_mb, desc="Scanning for sequences", unit="MB", unit_scale=True) as pbar:
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
                 # Submit all tasks
-                futures = {
-                    executor.submit(process_definitions, file_path, file_size): (file_path, file_size)
+                futures = [
+                    executor.submit(process_definitions, file_path, file_size)
                     for file_path, file_size in sql_files_with_sizes
-                }
+                ]
                 
                 # Process results as they complete
                 for future in as_completed(futures):
-                    file_size_processed, error = future.result()
-                    processed_size_pass1 += file_size_processed
-                    pbar.update(file_size_processed / (1024 * 1024))
+                    try:
+                        file_path, file_size_processed, error = future.result()
+                        processed_size_pass1 += file_size_processed
+                        pbar.update(file_size_processed / (1024 * 1024))
+                        if error:
+                            logger.warning(f"Error in {file_path}: {error}")
+                    except Exception as e:
+                        logger.error(f"Future failed with exception: {e}")
+                        continue
         
         sequences_found = registry.get_sequence_count()
         print(f"   ✓ Found {sequences_found} sequence definitions")
@@ -198,6 +206,7 @@ def main():
         def process_usages(file_path, file_size):
             """Process a single file for sequence usages."""
             try:
+                logger.debug(f"[Pass 2] Starting: {file_path.name} ({file_size / (1024*1024):.2f} MB)")
                 raw_sql = file_manager.read_file(file_path)
                 clean_sql = sanitizer.remove_comments(raw_sql)
                 usages = mapper.analyze_file(raw_sql, str(file_path))
@@ -206,25 +215,32 @@ def main():
                 with usages_lock:
                     all_usages.extend(usages)
                 
-                return file_size, len(usages), None
+                logger.debug(f"[Pass 2] Completed: {file_path.name} - {len(usages)} usages found")
+                return (file_path, file_size, len(usages), None)
             except Exception as e:
                 logger.error(f"Error processing {file_path} in Pass 2: {e}")
-                return file_size, 0, str(e)
+                return (file_path, file_size, 0, str(e))
         
         processed_size_pass2 = 0
         with tqdm(total=total_size_mb, desc="Analyzing usage", unit="MB", unit_scale=True) as pbar:
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
                 # Submit all tasks
-                futures = {
-                    executor.submit(process_usages, file_path, file_size): (file_path, file_size)
+                futures = [
+                    executor.submit(process_usages, file_path, file_size)
                     for file_path, file_size in sql_files_with_sizes
-                }
+                ]
                 
                 # Process results as they complete
                 for future in as_completed(futures):
-                    file_size_processed, usages_count, error = future.result()
-                    processed_size_pass2 += file_size_processed
-                    pbar.update(file_size_processed / (1024 * 1024))
+                    try:
+                        file_path, file_size_processed, usages_count, error = future.result()
+                        processed_size_pass2 += file_size_processed
+                        pbar.update(file_size_processed / (1024 * 1024))
+                        if error:
+                            logger.warning(f"Error in {file_path}: {error}")
+                    except Exception as e:
+                        logger.error(f"Future failed with exception: {e}")
+                        continue
         
         print(f"   ✓ Analyzed {len(all_usages)} sequence usages")
         

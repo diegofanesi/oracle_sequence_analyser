@@ -14,6 +14,7 @@ from sqlglot import exp
 from typing import List, Set, Dict, Tuple
 from data_structures import SequenceUsage, ContextType
 from sequence_registry import SequenceRegistry
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -28,20 +29,22 @@ class DependencyMapper:
     
     def __init__(self, sequence_registry: SequenceRegistry):
         """
-        Initialize the mapper with a populated sequence registry.
+        Initialize the mapper with a populated sequence registry (thread-safe).
         
         Args:
             sequence_registry: Registry containing all known sequences
         """
         self.registry = sequence_registry
-        self._resolved_positions: Set[Tuple[str, int]] = set()
+        # Removed instance-level _resolved_positions for thread safety
+        # Each analyze_file call will create its own local set
         logger.info("Initialized DependencyMapper")
     
     def analyze_file(self, raw_sql: str, file_name: str) -> List[SequenceUsage]:
         """
-        Analyze a SQL file for sequence usage.
+        Analyze a SQL file for sequence usage (thread-safe).
         
         This is the main entry point that orchestrates all analysis types.
+        Each file is analyzed independently, making it safe for parallel processing.
         
         Args:
             raw_sql: SQL code to analyze
@@ -52,8 +55,14 @@ class DependencyMapper:
         """
         usages = []
         
-        # Clear resolved positions for this file
-        self._resolved_positions.clear()
+        # Create a thread-local resolved positions set for this file
+        # Store it in a thread-local storage
+        if not hasattr(self, '_local'):
+            import threading
+            self._local = threading.local()
+        
+        # Initialize for this thread/file
+        self._local.resolved_positions = set()
         
         try:
             # Parse with sqlglot
@@ -125,7 +134,7 @@ class DependencyMapper:
                             snippet=snippet
                         )
                         usages.append(usage)
-                        self._resolved_positions.add((file_name, line_num))
+                        self._local.resolved_positions.add((file_name, line_num))
                         
                         logger.info(f"Mapped sequence {seq_name} to table {table_name} in INSERT (file: {file_name})")
             
@@ -174,7 +183,7 @@ class DependencyMapper:
                             snippet=snippet
                         )
                         usages.append(usage)
-                        self._resolved_positions.add((file_name, line_num))
+                        self._local.resolved_positions.add((file_name, line_num))
                         
                         logger.info(f"Mapped sequence {seq_name} to table {table_name} in UPDATE (file: {file_name})")
             
@@ -231,7 +240,7 @@ class DependencyMapper:
                                 snippet=snippet
                             )
                             usages.append(usage)
-                            self._resolved_positions.add((file_name, line_num))
+                            self._local.resolved_positions.add((file_name, line_num))
                             
                             logger.info(f"Mapped sequence {seq_name} to table {table_name} in DEFAULT (file: {file_name})")
             
@@ -288,7 +297,7 @@ class DependencyMapper:
                             snippet=snippet
                         )
                         usages.append(usage)
-                        self._resolved_positions.add((file_name, line_num))
+                        self._local.resolved_positions.add((file_name, line_num))
                         
                         logger.info(f"Mapped sequence {seq_name} to table {table_name} in TRIGGER (file: {file_name})")
             

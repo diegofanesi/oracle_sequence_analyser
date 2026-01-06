@@ -12,6 +12,7 @@ import sqlglot
 from sqlglot import exp, parse_one
 from typing import Set, List
 from data_structures import Token
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -25,8 +26,9 @@ class SequenceRegistry:
     """
     
     def __init__(self):
-        """Initialize an empty sequence registry."""
+        """Initialize an empty sequence registry with thread safety."""
         self._sequences: Set[str] = set()
+        self._lock = threading.Lock()  # Thread-safe access to registry
         logger.info("Initialized SequenceRegistry")
     
     def extract_definitions(self, raw_sql: str, file_name: str) -> None:
@@ -128,16 +130,17 @@ class SequenceRegistry:
     
     def get_all_sequences(self) -> Set[str]:
         """
-        Get all registered sequence names.
+        Get all registered sequence names (thread-safe).
         
         Returns:
             Set of sequence names (normalized to uppercase)
         """
-        return self._sequences.copy()
+        with self._lock:
+            return self._sequences.copy()
     
     def exists(self, sequence_name: str) -> bool:
         """
-        Check if a sequence name exists in the registry.
+        Check if a sequence name exists in the registry (thread-safe).
         
         Args:
             sequence_name: Name to check
@@ -148,23 +151,25 @@ class SequenceRegistry:
         # Normalize to uppercase for comparison
         normalized = sequence_name.upper()
         
-        # Check exact match
-        if normalized in self._sequences:
-            return True
-        
-        # Check if it's a qualified name match (handle schema prefixes)
-        for seq in self._sequences:
-            if seq.endswith('.' + normalized) or normalized.endswith('.' + seq.split('.')[-1]):
+        with self._lock:
+            # Check exact match
+            if normalized in self._sequences:
                 return True
+            
+            # Check if it's a qualified name match (handle schema prefixes)
+            for seq in self._sequences:
+                if seq.endswith('.' + normalized) or normalized.endswith('.' + seq.split('.')[-1]):
+                    return True
         
         return False
     
     def get_sequence_count(self) -> int:
         """
-        Get the total number of sequences registered.
+        Get the total number of sequences registered (thread-safe).
         
         Returns:
             Count of sequences
         """
-        return len(self._sequences)
+        with self._lock:
+            return len(self._sequences)
 

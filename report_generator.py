@@ -108,17 +108,28 @@ class ReportGenerator:
                         "context_type": usage.context_type.value
                     })
         
+        # Build lists of sequence names
+        all_defined_sequence_names = sorted(list(defined_sequences)) if sequence_registry else []
+        sequences_with_usage_names = sorted(list(all_sequences_with_usage))
+        sequences_without_usage = sorted(list(defined_sequences - all_sequences_with_usage)) if sequence_registry else []
+        external_sequence_names = sorted(list(external_sequences))
+        
         # Build final structure
         result = {
             "summary": {
                 "total_sequences_defined": total_sequences_defined,
                 "sequences_with_resolved_mappings": len(sequence_to_tables),
                 "sequences_with_usage": len(all_sequences_with_usage),
+                "sequences_without_usage": len(sequences_without_usage),
                 "external_sequences_referenced": len(external_sequences),
                 "total_resolved_mappings": len(resolved),
                 "total_unresolved_usages": len(unresolved_list),
                 "unique_tables_referenced": len(set(usage.table_name for usage in resolved if usage.table_name))
             },
+            "all_defined_sequences": all_defined_sequence_names,
+            "sequences_with_usage": sequences_with_usage_names,
+            "sequences_without_usage": sequences_without_usage,
+            "external_sequences_used": external_sequence_names,
             "mappings": mappings,
             "external_sequences": sorted([{
                 "sequence_name": seq,
@@ -170,6 +181,7 @@ class ReportGenerator:
         print(f"\n📊 Statistics:")
         print(f"  • Total Sequences Defined:       {summary.get('total_sequences_defined', 0)}")
         print(f"  • Sequences with Usage Found:    {summary.get('sequences_with_usage', 0)}")
+        print(f"  • Sequences WITHOUT Usage:       {summary.get('sequences_without_usage', 0)}")
         print(f"  • Sequences with Auto-Mapping:   {summary.get('sequences_with_resolved_mappings', 0)}")
         print(f"  • External Sequences Referenced: {summary.get('external_sequences_referenced', 0)}")
         print(f"  • Total Resolved Mappings:       {summary.get('total_resolved_mappings', 0)}")

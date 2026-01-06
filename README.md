@@ -14,12 +14,15 @@ Traditional text-search approaches fail to accurately identify these relationshi
 
 ## ✨ Features
 
+- **Parallel Processing**: Multi-threaded analysis for fast processing of large codebases
 - **Comprehensive Analysis**: Identifies sequences in INSERT, UPDATE, DEFAULT, TRIGGER, and PROCEDURE contexts
 - **AST-Based Parsing**: Uses `sqlglot` for reliable Oracle SQL parsing (not regex)
 - **Safety Net**: Flags any sequence usage that cannot be automatically resolved
 - **Detailed Reporting**: Generates JSON output with line numbers and code snippets
-- **Progress Tracking**: Visual progress bars for large codebases
-- **Robust File Handling**: Supports multiple file extensions and encoding fallback
+- **Progress Tracking**: Size-based progress bars (MB processed) for accurate time estimates
+- **Recursive Scanning**: Automatically finds .sql files in all subdirectories
+- **Robust File Handling**: Encoding fallback (UTF-8 → Latin-1) for legacy files
+- **Thread-Safe**: Designed for safe parallel execution with proper locking
 
 ## 📋 Requirements
 
@@ -63,6 +66,12 @@ python main.py /path/to/oracle/scripts --verbose
 python main.py /path/to/oracle/scripts --detailed
 ```
 
+### Parallel Processing (Recommended for Large Codebases)
+
+```bash
+python main.py /path/to/oracle/scripts --jobs 8
+```
+
 ### Command-Line Options
 
 | Option | Description |
@@ -71,49 +80,50 @@ python main.py /path/to/oracle/scripts --detailed
 | `-o, --output` | Output JSON file path (default: `sequence_dependencies.json`) |
 | `-v, --verbose` | Enable verbose logging (DEBUG level) |
 | `-d, --detailed` | Print detailed report to console |
+| `-j, --jobs` | Number of parallel worker threads (default: CPU count) |
 
 ## 📁 Supported File Extensions
 
 The tool automatically scans for files with these extensions:
-- `.sql` - Standard SQL scripts
-- `.txt` - Text files containing SQL
-- `.prc` - Procedures
-- `.pkg` - Packages
-- `.fnc` - Functions
-- `.trg` - Triggers
-- `.pks` - Package specifications
-- `.pkb` - Package bodies
+- `.sql` - Standard SQL scripts (recursively scans all subdirectories)
 
 ## 📊 Output Format
+
+**📄 See [Report Format Documentation](REPORT_FORMAT.md) for complete field descriptions and examples.**
+
+The tool generates a comprehensive JSON report containing:
+- **Summary statistics**: Total sequences, mappings, unresolved usages
+- **Complete sequence inventory**: All defined sequences and their usage status
+- **Sequence-to-table mappings**: Clear relationships for refactoring
+- **External sequence references**: Cross-schema dependencies
+- **Unresolved usages**: Cases requiring manual review with code snippets
 
 The tool generates a JSON file with the following structure:
 
 ```json
 {
   "summary": {
-    "total_sequences_found": 12,
-    "total_resolved_mappings": 45,
-    "total_unresolved_usages": 3,
-    "unique_tables_referenced": 18
+    "total_sequences_defined": 4,
+    "sequences_with_usage": 4,
+    "sequences_without_usage": 0,
+    "sequences_with_resolved_mappings": 4,
+    "total_resolved_mappings": 8
   },
+  "all_defined_sequences": [
+    "SCHEMA.SEQUENCE_1",
+    "SCHEMA.SEQUENCE_2",
+    ...
+  ],
+  "sequences_with_usage": [...],
+  "sequences_without_usage": [...],
+  "external_sequences_used": [...],
   "mappings": [
     {
-      "sequence_name": "SEQ_CUSTOMER_ID",
-      "used_in_tables": ["CUSTOMERS", "ARCHIVE_CUSTOMERS"]
-    },
-    {
-      "sequence_name": "SEQ_ORDER_ID",
-      "used_in_tables": ["ORDERS"]
+      "sequence_name": "SCHEMA.SEQUENCE_NAME",
+      "used_in_tables": ["TABLE_1", "TABLE_2"]
     }
   ],
-  "unresolved_usages": [
-    {
-      "sequence_name": "SEQ_AUDIT_LOG",
-      "file": "audit_proc.sql",
-      "line_number": 45,
-      "context_snippet": ">>> v_id := SEQ_AUDIT_LOG.NEXTVAL;"
-    }
-  ]
+  "unresolved_usages": [...]
 }
 ```
 
@@ -122,6 +132,11 @@ The tool generates a JSON file with the following structure:
 1. **summary**: High-level statistics about the analysis
 2. **mappings**: Sequence-to-table relationships that were successfully resolved
 3. **unresolved_usages**: Sequence usages that require manual review (with file locations and code snippets)
+
+## 📚 Documentation
+
+- **[Report Format Guide](REPORT_FORMAT.md)** - Complete JSON output field descriptions and examples
+- **[Architecture Overview](ARCHITECTURE.md)** - Technical design and implementation details
 
 ## 🏗️ Architecture
 

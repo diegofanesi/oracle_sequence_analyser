@@ -9,7 +9,7 @@ This module handles:
 
 import logging
 from pathlib import Path
-from typing import Generator, List
+from typing import Generator, List, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -17,8 +17,8 @@ logger = logging.getLogger(__name__)
 class DDLFileManager:
     """Manages file system operations for DDL file discovery and reading."""
     
-    # Supported file extensions for Oracle DDL scripts
-    SUPPORTED_EXTENSIONS = {'.sql', '.txt', '.prc', '.pkg', '.fnc', '.trg', '.pks', '.pkb'}
+    # Supported file extensions for Oracle DDL scripts (only .sql by default)
+    SUPPORTED_EXTENSIONS = {'.sql'}
     
     # Directories to ignore
     IGNORE_DIRS = {'.git', '__pycache__', 'node_modules', '.svn'}
@@ -68,6 +68,24 @@ class DDLFileManager:
                 logger.debug(f"Found SQL file: {file_path}")
                 yield file_path
     
+    def get_sql_files_with_size(self) -> List[Tuple[Path, int]]:
+        """
+        Recursively walk the directory tree and return SQL files with their sizes.
+        
+        Returns:
+            List of tuples (Path, size_in_bytes)
+        """
+        files_with_sizes = []
+        for file_path in self.get_sql_files():
+            try:
+                file_size = file_path.stat().st_size
+                files_with_sizes.append((file_path, file_size))
+            except Exception as e:
+                logger.warning(f"Could not get size for {file_path}: {e}")
+                # Still include the file with size 0
+                files_with_sizes.append((file_path, 0))
+        return files_with_sizes
+    
     def read_file(self, file_path: Path) -> str:
         """
         Read file content with encoding fallback.
@@ -108,4 +126,38 @@ class DDLFileManager:
             Number of SQL files found
         """
         return sum(1 for _ in self.get_sql_files())
+    
+    def get_total_size(self, files: List[Path]) -> int:
+        """
+        Calculate the total size of all files in bytes.
+        
+        Args:
+            files: List of file paths
+            
+        Returns:
+            Total size in bytes
+        """
+        total_size = 0
+        for file_path in files:
+            try:
+                total_size += file_path.stat().st_size
+            except Exception as e:
+                logger.warning(f"Could not get size for {file_path}: {e}")
+        return total_size
+    
+    def format_size(self, size_bytes: int) -> str:
+        """
+        Format bytes to human-readable size.
+        
+        Args:
+            size_bytes: Size in bytes
+            
+        Returns:
+            Formatted size string (e.g., "1.5 MB")
+        """
+        for unit in ['B', 'KB', 'MB', 'GB']:
+            if size_bytes < 1024.0:
+                return f"{size_bytes:.1f} {unit}"
+            size_bytes /= 1024.0
+        return f"{size_bytes:.1f} TB"
 

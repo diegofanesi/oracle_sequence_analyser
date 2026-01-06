@@ -17,6 +17,9 @@ import logging
 import sys
 from pathlib import Path
 from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import os
 
 from file_manager import DDLFileManager
 from sanitizer import OracleSanitizer
@@ -96,11 +99,18 @@ Examples:
         help='Print detailed report to console'
     )
     
+    parser.add_argument(
+        '-j', '--jobs',
+        type=int,
+        default=None,
+        help='Number of parallel worker threads (default: CPU count)'
+    )
+    
     return parser.parse_args()
 
 
 def main():
-    """Main execution flow."""
+    """Main execution flow with parallel processing."""
     # Parse arguments
     args = parse_arguments()
     
@@ -108,45 +118,68 @@ def main():
     setup_logging(args.verbose)
     logger = logging.getLogger(__name__)
     
+    # Determine number of workers
+    num_workers = args.jobs if args.jobs else os.cpu_count() or 4
+    
     print("\n" + "="*70)
     print("ORACLE SEQUENCE DEPENDENCY MAPPER")
     print("="*70)
+    print(f"⚙️  Using {num_workers} parallel worker threads")
     
     try:
         # Step 1: Initialize File Manager
         logger.info(f"Initializing file manager for directory: {args.directory}")
         file_manager = DDLFileManager(args.directory)
         
-        # Count files for progress bar
+        # Get files and total size for progress bar
         print("\n📁 Scanning directory structure...")
-        sql_files = list(file_manager.get_sql_files())
-        total_files = len(sql_files)
+        sql_files_with_sizes = list(file_manager.get_sql_files_with_size())
+        total_files = len(sql_files_with_sizes)
+        total_size_bytes = sum(size for _, size in sql_files_with_sizes)
+        total_size_mb = total_size_bytes / (1024 * 1024)
         
         if total_files == 0:
             print(f"⚠️  No SQL files found in {args.directory}")
-            print("   Supported extensions: .sql, .txt, .prc, .pkg, .fnc, .trg, .pks, .pkb")
+            print("   Supported extensions: .sql")
             return 1
         
-        print(f"   Found {total_files} SQL files to analyze")
+        print(f"   Found {total_files} SQL files ({total_size_mb:.2f} MB)")
         
         # Step 2: Initialize components
+        logger.info("Initializing components")
         sanitizer = OracleSanitizer()
-        registry = SequenceRegistry()
-        mapper = DependencyMapper(registry)
+        registry = SequenceRegistry()  # Thread-safe
+        mapper = DependencyMapper(registry)  # Thread-safe
         report_gen = ReportGenerator()
         
-        # Step 3: PASS 1 - Extract sequence definitions
+        # Step 3: PASS 1 - Extract sequence definitions (parallel)
         print("\n🔍 Pass 1: Identifying sequence definitions...")
         
-        for file_path in tqdm(sql_files, desc="Scanning for sequences", unit="file"):
+        def process_definitions(file_path, file_size):
+            """Process a single file for sequence definitions."""
             try:
                 raw_sql = file_manager.read_file(file_path)
                 clean_sql = sanitizer.remove_comments(raw_sql)
                 registry.extract_definitions(clean_sql, str(file_path))
-            
+                return file_size, None
             except Exception as e:
                 logger.error(f"Error processing {file_path} in Pass 1: {e}")
-                continue
+                return file_size, str(e)
+        
+        processed_size_pass1 = 0
+        with tqdm(total=total_size_mb, desc="Scanning for sequences", unit="MB", unit_scale=True) as pbar:
+            with ThreadPoolExecutor(max_workers=num_workers) as executor:
+                # Submit all tasks
+                futures = {
+                    executor.submit(process_definitions, file_path, file_size): (file_path, file_size)
+                    for file_path, file_size in sql_files_with_sizes
+                }
+                
+                # Process results as they complete
+                for future in as_completed(futures):
+                    file_size_processed, error = future.result()
+                    processed_size_pass1 += file_size_processed
+                    pbar.update(file_size_processed / (1024 * 1024))
         
         sequences_found = registry.get_sequence_count()
         print(f"   ✓ Found {sequences_found} sequence definitions")
@@ -155,21 +188,43 @@ def main():
             print("\n⚠️  No sequences found. Nothing to map.")
             return 0
         
-        # Step 4: PASS 2 - Map sequence usage to tables
+        # Step 4: PASS 2 - Map sequence usage to tables (parallel)
         print("\n🔗 Pass 2: Mapping sequences to tables...")
         
+        # Thread-safe list for collecting results
         all_usages = []
+        usages_lock = threading.Lock()
         
-        for file_path in tqdm(sql_files, desc="Analyzing usage", unit="file"):
+        def process_usages(file_path, file_size):
+            """Process a single file for sequence usages."""
             try:
                 raw_sql = file_manager.read_file(file_path)
                 clean_sql = sanitizer.remove_comments(raw_sql)
                 usages = mapper.analyze_file(raw_sql, str(file_path))
-                all_usages.extend(usages)
-            
+                
+                # Thread-safe append
+                with usages_lock:
+                    all_usages.extend(usages)
+                
+                return file_size, len(usages), None
             except Exception as e:
                 logger.error(f"Error processing {file_path} in Pass 2: {e}")
-                continue
+                return file_size, 0, str(e)
+        
+        processed_size_pass2 = 0
+        with tqdm(total=total_size_mb, desc="Analyzing usage", unit="MB", unit_scale=True) as pbar:
+            with ThreadPoolExecutor(max_workers=num_workers) as executor:
+                # Submit all tasks
+                futures = {
+                    executor.submit(process_usages, file_path, file_size): (file_path, file_size)
+                    for file_path, file_size in sql_files_with_sizes
+                }
+                
+                # Process results as they complete
+                for future in as_completed(futures):
+                    file_size_processed, usages_count, error = future.result()
+                    processed_size_pass2 += file_size_processed
+                    pbar.update(file_size_processed / (1024 * 1024))
         
         print(f"   ✓ Analyzed {len(all_usages)} sequence usages")
         
